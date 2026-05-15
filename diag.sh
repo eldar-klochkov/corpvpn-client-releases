@@ -3,7 +3,7 @@
 #
 # Usage:
 #   1. Connect to CorpVPN in the app (so we capture the active/broken state)
-#   2. Run:   curl -fsSL https://raw.githubusercontent.com/eldar-klochkov/corpvpn-client/v1.7.6-windows-port/scripts/diag.sh -o ~/diag.sh
+#   2. Run:   curl -fsSL https://raw.githubusercontent.com/eldar-klochkov/corpvpn-client-releases/main/diag.sh -o ~/diag.sh
 #             sudo bash ~/diag.sh
 #   3. Send the contents of /tmp/corpvpn-diag-deep.txt to the maintainer.
 #
@@ -25,6 +25,23 @@ exec > >(tee "$OUT") 2>&1
 
 set +e   # never abort on a failing check
 sep() { echo; echo "═══════════════ $* ═══════════════"; }
+
+# Portable "timeout" — macOS lacks GNU `timeout` by default. Use this
+# wrapper instead. Backgrounds the command, sleeps, then SIGTERM.
+run_timeout() {
+  local secs="$1"; shift
+  "$@" &
+  local _pid=$!
+  ( sleep "$secs" && kill -TERM "$_pid" 2>/dev/null ) &
+  local _killer=$!
+  wait "$_pid" 2>/dev/null
+  local _rc=$?
+  kill "$_killer" 2>/dev/null
+  return $_rc
+}
+
+# Cache sudo creds once so the script doesn't re-prompt mid-stream.
+sudo -v 2>/dev/null
 
 sep "0. Stamp"
 date; echo "user: $(id -un)  host: $(hostname)  tz: $(date +%Z)"
@@ -98,9 +115,12 @@ sudo pfctl -ss 2>&1 | grep '10.53.0.2' | head
 # ───────────────────────────── E. openconnect + CorpVPN processes
 sep "E1. openconnect processes"
 pgrep -fl openconnect
-echo "count: $(pgrep -fc openconnect)"
-sep "E2. corpvpn / CorpVPN processes"
-ps -ax -o pid,ppid,user,command 2>/dev/null | grep -iE 'corpvpn|openconnect|vpnc' | grep -v grep
+echo "count: $(pgrep -f openconnect | wc -l | tr -d ' ')"
+sep "E2. CorpVPN process tree (start time + cmdline)"
+# Match only the actual binary paths, NOT random tools that happen to
+# have 'corpvpn' as a path substring (e.g. development shells).
+ps -ax -o pid,ppid,user,lstart,command 2>/dev/null | \
+  awk '/\/CorpVPN\.app\/Contents\/MacOS\/corpvpn|\/openconnect( |$)|vpnc-script/ && !/awk/ {print}'
 sep "E3. openconnect binary version + path"
 which openconnect
 openconnect --version 2>&1 | head -3
@@ -160,38 +180,78 @@ sep "H2. nc UDP to DNS port"
 nc -uvz -w 3 10.53.0.2 53 2>&1
 sep "H3. ping VPN gateway (10.99.0.1)"
 ping -c 3 -W 2000 10.99.0.1 2>&1 | tail -5
-sep "H4. ping ANOTHER 10.53 host (gateway), if available"
-ping -c 2 -W 2000 10.53.0.1 2>&1 | tail -3
-sep "H5. ping internet to confirm general network"
+sep "H4. ping internet to confirm general network"
 ping -c 2 -W 2000 1.1.1.1 2>&1 | tail -3
-sep "H6. traceroute to 10.53.0.2 (max 5 hops)"
+sep "H5. traceroute to 10.53.0.2 (max 5 hops)"
 traceroute -m 5 -w 2 10.53.0.2 2>&1 | head -10
-sep "H7. Path MTU on utun (large packet)"
+sep "H6. Near-MTU ping through tunnel (sub-MTU, must succeed)"
 TUN=$(ifconfig -l | tr ' ' '\n' | grep utun | tail -1)
-echo "Using $TUN, MTU=$(ifconfig $TUN | awk '/mtu/{print $NF; exit}')"
-ping -c 2 -D -s 1400 -W 1000 10.99.0.1 2>&1 | tail -5
+MTU=$(ifconfig $TUN 2>/dev/null | awk '/mtu/{print $NF; exit}')
+echo "Using $TUN, MTU=$MTU"
+# 1300 < 1378 typical MTU. If this fails the tunnel itself can't carry
+# anything bigger than ~64-byte ICMPs.
+ping -c 2 -s 1300 -W 1000 10.99.0.1 2>&1 | tail -5
 
 # ───────────────────────────── I. Live tcpdump while sending probes
-sep "I1. Live tcpdump on every utun + en0 for DNS to 10.53.0.2 (5 sec)"
+sep "I1. Live tcpdump on the CorpVPN utun while sending DNS probes"
 TUN=$(ifconfig -l | tr ' ' '\n' | grep utun | tail -1)
-echo "Last utun = $TUN (this should be CorpVPN's)"
+echo "Capturing on $TUN (last utun — should be CorpVPN's). 6-second window."
+TMP_PCAP=$(mktemp -t corpvpn-dns-XXXXXX).log
 (
-  sudo timeout 8 tcpdump -ni any -nn "host 10.53.0.2" -c 20 2>&1 &
+  sudo tcpdump -ni "$TUN" -nn "host 10.53.0.2 or port 53" > "$TMP_PCAP" 2>&1 &
   TPID=$!
   sleep 1
-  dig @10.53.0.2 int.stellarcard.io +tries=1 +timeout=2 +short >/dev/null 2>&1 &
+  # Fire two parallel probes — one via dig direct to 10.53.0.2, one
+  # via the macOS resolver path so we see whether dscacheutil picks
+  # 10.53.0.2 at all.
+  dig @10.53.0.2 int.stellarcard.io   +tries=1 +timeout=2 +short >/dev/null 2>&1 &
   dig @10.53.0.2 int.netreach.digital +tries=1 +timeout=2 +short >/dev/null 2>&1 &
-  sleep 5
-  wait $TPID 2>/dev/null
-) 2>&1 | tail -25
+  dscacheutil -q host -a name int.stellarcard.io >/dev/null 2>&1 &
+  sleep 4
+  sudo kill "$TPID" 2>/dev/null
+  wait 2>/dev/null
+)
+echo "--- captured packets ---"
+cat "$TMP_PCAP" | tail -40
+rm -f "$TMP_PCAP"
+
+sep "I2. Same window — also sniff host en0 (in case the query escaped the tunnel onto the local LAN)"
+# If we see 10.53.0.2 traffic on en0 (a real public route somewhere)
+# something is leaking DNS outside the tunnel.
+PHYS=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+echo "Default physical iface = ${PHYS:-?}"
+if [ -n "$PHYS" ]; then
+  TMP_PCAP2=$(mktemp -t corpvpn-leak-XXXXXX).log
+  (
+    sudo tcpdump -ni "$PHYS" -nn "host 10.53.0.2 or (port 53 and dst host 10.53.0.2)" > "$TMP_PCAP2" 2>&1 &
+    TPID2=$!
+    sleep 1
+    dig @10.53.0.2 int.stellarcard.io +tries=1 +timeout=2 +short >/dev/null 2>&1
+    sleep 2
+    sudo kill "$TPID2" 2>/dev/null
+    wait 2>/dev/null
+  )
+  echo "--- captured on $PHYS (should be empty — DNS to 10.53.0.2 must go via tunnel) ---"
+  cat "$TMP_PCAP2" | tail -10
+  rm -f "$TMP_PCAP2"
+fi
 
 # ───────────────────────────── J. Daemons + caches
 sep "J1. mDNSResponder state"
-sudo launchctl list | grep -i mdns
-sep "J2. DNS cache hit?"
-sudo log show --predicate 'process == "mDNSResponder"' --info --last 30s 2>/dev/null | grep -iE 'int\.stellarcard|int\.netreach|10\.53\.0\.2' | head -10
-sep "J3. Network changes recent"
-sudo log show --predicate 'subsystem CONTAINS "com.apple.SystemConfiguration"' --info --last 5m 2>/dev/null | grep -iE 'DNS|resolver' | tail -10
+sudo launchctl list 2>/dev/null | grep -i mdns
+sep "J2. mDNSResponder recent activity around our domains (last 5 min)"
+sudo log show --predicate 'process == "mDNSResponder"' --last 5m 2>/dev/null | \
+  grep -iE 'int\.stellarcard|int\.netreach|10\.53\.0\.2' | tail -20
+sep "J3. Network config changes recent (last 10 min)"
+sudo log show --predicate '(subsystem == "com.apple.SystemConfiguration") OR (subsystem == "com.apple.network.configuration")' --last 10m 2>/dev/null | \
+  grep -iE 'DNS|resolver|utun4|10\.99|10\.53' | tail -20
+
+sep "J4. Application firewalls / network filters / EDR processes"
+# Anything on this list will quietly modify DNS or block traffic.
+ps -axo pid,user,command 2>/dev/null | grep -iE 'littlesnitch|lulu|radiosilence|handsoff|murus|crowdstrike|sentinel|sophos|webroot|malwarebytes|carbon[ -]?black|jamf|cloudflared|warp-svc|nordvpn|outline|amneziavpn|wireguard' | grep -v grep | head -20
+
+sep "J5. Active VPN configurations on the system (system VPN preferences)"
+scutil --nc list 2>/dev/null | head -20
 
 # ───────────────────────────── K. CorpVPN-specific app info
 sep "K1. CorpVPN.app version"
