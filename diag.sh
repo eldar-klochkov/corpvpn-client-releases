@@ -45,7 +45,7 @@ sudo -v 2>/dev/null
 
 sep "0. Stamp"
 date; echo "user: $(id -un)  host: $(hostname)  tz: $(date +%Z)"
-echo "diag-script-version: 1"
+echo "diag-script-version: 2"
 
 # ───────────────────────────── A. System
 sep "A1. macOS version"
@@ -73,7 +73,12 @@ netstat -rn -f inet
 sep "B5. netstat routes (inet6)"
 netstat -rn -f inet6 | head -20
 sep "B6. route get for key destinations"
-for dst in 10.53.0.2 10.99.0.1 10.47.0.1 1.1.1.1 192.168.0.1; do
+# 10.53.0.2 = corp DNS (must go through CorpVPN tunnel)
+# 10.99.0.1 = CorpVPN gateway
+# 10.47.0.1 = sample corp host (must go through CorpVPN tunnel)
+# 8.8.8.8   = public DNS (must go through default route — en0 or other VPN)
+# 1.1.1.1   = public DNS (sanity check)
+for dst in 10.53.0.2 10.99.0.1 10.47.0.1 8.8.8.8 1.1.1.1; do
   echo "--- $dst ---"; route get "$dst" 2>&1 | head -10
 done
 
@@ -194,8 +199,15 @@ ping -c 2 -s 1300 -W 1000 10.99.0.1 2>&1 | tail -5
 
 # ───────────────────────────── I. Live tcpdump while sending probes
 sep "I1. Live tcpdump on the CorpVPN utun while sending DNS probes"
-TUN=$(ifconfig -l | tr ' ' '\n' | grep utun | tail -1)
-echo "Capturing on $TUN (last utun — should be CorpVPN's). 6-second window."
+# CorpVPN's tun is identified by the 10.99.0.x address (CLIENTNET).
+# Don't just take the last utun — Amnezia / Tailscale / WireGuard may
+# attach AFTER CorpVPN and the "last" utun would then be wrong.
+TUN=$(ifconfig | awk '/^utun[0-9]/{name=$1;sub(":","",name)} /inet 10\.99\./{print name; exit}')
+if [ -z "$TUN" ]; then
+  TUN=$(ifconfig -l | tr ' ' '\n' | grep utun | tail -1)
+  echo "WARN: no utun has 10.99.x address — falling back to last utun ($TUN)"
+fi
+echo "Capturing on $TUN (CorpVPN's tunnel — has the 10.99.x IP). 6-second window."
 TMP_PCAP=$(mktemp -t corpvpn-dns-XXXXXX).log
 (
   sudo tcpdump -ni "$TUN" -nn "host 10.53.0.2 or port 53" > "$TMP_PCAP" 2>&1 &
@@ -239,8 +251,15 @@ fi
 # ───────────────────────────── J. Daemons + caches
 sep "J1. mDNSResponder state"
 sudo launchctl list 2>/dev/null | grep -i mdns
-sep "J2. mDNSResponder recent activity around our domains (last 5 min)"
-sudo log show --predicate 'process == "mDNSResponder"' --last 5m 2>/dev/null | \
+sep "J2. mDNSResponder recent activity around our domains"
+# Trigger fresh lookups so we have something to see in the log, then
+# wait briefly for the events to flush, then read the last 2 min.
+(
+  dscacheutil -q host -a name int.stellarcard.io   >/dev/null 2>&1
+  dscacheutil -q host -a name int.netreach.digital >/dev/null 2>&1
+) &
+sleep 1
+sudo log show --predicate 'process == "mDNSResponder"' --last 2m 2>/dev/null | \
   grep -iE 'int\.stellarcard|int\.netreach|10\.53\.0\.2' | tail -20
 sep "J3. Network config changes recent (last 10 min)"
 sudo log show --predicate '(subsystem == "com.apple.SystemConfiguration") OR (subsystem == "com.apple.network.configuration")' --last 10m 2>/dev/null | \
